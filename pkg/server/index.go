@@ -47,6 +47,12 @@ func InitWebApp(views fiber.Views) *webApp {
 	app := fiber.New(fiber.Config{
 		DisableStartupMessage: true,
 		Views:                 views,
+		ErrorHandler: func(ctx *fiber.Ctx, err error) error {
+			if fiberErr, ok := err.(*fiber.Error); ok && fiberErr.Code == fiber.StatusNotFound {
+				logger.Debugf("no route matched: method=%s path=%s", ctx.Method(), ctx.Path())
+			}
+			return fiber.DefaultErrorHandler(ctx, err)
+		},
 	})
 	app.Use(recover.New(recover.Config{
 		EnableStackTrace: true,
@@ -90,6 +96,9 @@ func (a *webApp) Delete(path string, handlers ...fiber.Handler) fiber.Router {
 	return a.app.Delete(path, handlers...)
 }
 func (a *webApp) Start(addr string) error {
+	for _, route := range a.app.GetRoutes(true) {
+		logger.Debugf("registered route: %s %s", route.Method, route.Path)
+	}
 	return a.app.Listen(addr)
 }
 func (a *webApp) Shutdown() error {
