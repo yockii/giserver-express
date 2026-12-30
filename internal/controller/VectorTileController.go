@@ -78,10 +78,12 @@ func (*vectorTileController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.VectorTileService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -98,7 +100,7 @@ func (*vectorTileController) List(ctx *fiber.Ctx) error {
 }
 
 func (c *vectorTileController) VectorTileInfo(ctx *fiber.Ctx) error {
-	vtName := ctx.Params("name")
+	vtName := util.UnescapeURLPath(ctx.Params("name"))
 
 	if strings.HasSuffix(vtName, ".json") {
 		vtName = strings.TrimSuffix(vtName, ".json")
@@ -149,7 +151,7 @@ func (c *vectorTileController) VectorTileInfo(ctx *fiber.Ctx) error {
 }
 
 func (c *vectorTileController) GetSpriteJson(ctx *fiber.Ctx) error {
-	vtName := ctx.Params("name")
+	vtName := util.UnescapeURLPath(ctx.Params("name"))
 
 	reader, err := service.VectorTileService.ReadMvtFile(vtName, "", "sprites", "sprite.json")
 	if err != nil {
@@ -164,7 +166,7 @@ func (c *vectorTileController) GetSpriteJson(ctx *fiber.Ctx) error {
 }
 
 func (c *vectorTileController) GetStyleJson(ctx *fiber.Ctx) error {
-	vtName := ctx.Params("name")
+	vtName := util.UnescapeURLPath(ctx.Params("name"))
 
 	reader, err := service.VectorTileService.ReadMvtFile(vtName, "styles", "style.json")
 	if err != nil {
@@ -195,14 +197,14 @@ func (c *vectorTileController) GetStyleJson(ctx *fiber.Ctx) error {
 }
 
 func (c *vectorTileController) GetMvtFile(ctx *fiber.Ctx) error {
-	df := ctx.Params("*")
+	df := util.UnescapeURLPath(ctx.Params("*"))
 	dfArray := strings.Split(df, "/")
 	var dp []string
 	for _, s := range dfArray {
 		dp = append(dp, s)
 	}
 
-	vtName := ctx.Params("name")
+	vtName := util.UnescapeURLPath(ctx.Params("name"))
 
 	requestFileName := dp[len(dp)-1]
 	ct := fiber.MIMEApplicationJSONCharsetUTF8
@@ -224,9 +226,6 @@ func (c *vectorTileController) GetMvtFile(ctx *fiber.Ctx) error {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
 	if reader == nil {
-		if strings.HasSuffix(requestFileName, ".mvt") {
-			return ctx.SendStatus(fiber.StatusInternalServerError)
-		}
 		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	ctx.Set(fiber.HeaderCacheControl, "max-age=86400")

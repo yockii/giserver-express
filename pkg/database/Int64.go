@@ -33,6 +33,7 @@ func (i *Int64) UnmarshalJSON(data []byte) error {
 	s = strings.Replace(s, "\"", "", -1)
 	if s == "null" || s == "" {
 		*i = Int64(0)
+		return nil
 	}
 	iv, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {

@@ -69,10 +69,12 @@ func (*sceneController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.SceneService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -92,8 +94,7 @@ func (c *sceneController) SceneInfo(ctx *fiber.Ctx) error {
 	sceneIdStr := ctx.Params("sceneId")
 	sceneIdInt64, err := strconv.ParseInt(sceneIdStr, 10, 64)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	sceneId := database.Int64(sceneIdInt64)
 	var scene *domain.Scene
@@ -119,8 +120,7 @@ func (c *sceneController) SceneLayers(ctx *fiber.Ctx) error {
 	sceneIdStr := ctx.Params("sceneId")
 	sceneIdInt64, err := strconv.ParseInt(sceneIdStr, 10, 64)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	sceneId := database.Int64(sceneIdInt64)
 	var layers []*domain.SceneLayer

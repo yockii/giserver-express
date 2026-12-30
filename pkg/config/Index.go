@@ -97,6 +97,11 @@ func GetInt(key string) int {
 func GetBool(key string) bool {
 	return DefaultInstance.GetBool(key)
 }
+
+// IsDebug 是否为调试模式（-debug 启动参数或配置 app.debug=true），仅此模式下注册调试接口
+func IsDebug() bool {
+	return DefaultInstance.GetBool("app.debug")
+}
 func GetUint(key string) uint {
 	return DefaultInstance.GetUint(key)
 }

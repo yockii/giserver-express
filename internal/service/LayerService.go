@@ -13,6 +13,9 @@ import (
 
 var LayerService = new(layerService)
 
+// ErrDataNotExists 新增图层时指定的三维数据不存在
+var ErrDataNotExists = errors.New("data not exists")
+
 type layerService struct{}
 
 func (*layerService) Add(layer *model.SceneLayer) (duplicated bool, err error) {
@@ -37,7 +40,7 @@ func (*layerService) Add(layer *model.SceneLayer) (duplicated bool, err error) {
 	}
 	if !exists {
 		logger.Debugln("data not exists...")
-		return
+		return false, ErrDataNotExists
 	}
 
 	logger.Infoln("ready to add layer...")

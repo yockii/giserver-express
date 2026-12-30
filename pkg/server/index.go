@@ -1,8 +1,10 @@
 package server
 
 import (
-	"github.com/gofiber/fiber/v2"
 	"net"
+	"time"
+
+	"github.com/gofiber/fiber/v2"
 
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/recover"
@@ -28,6 +30,12 @@ func init() {
 
 func initServerDefault() {
 	config.DefaultInstance.SetDefault("server.port", 13579)
+	config.DefaultInstance.SetDefault("server.readTimeout", "30s")
+	config.DefaultInstance.SetDefault("server.idleTimeout", "120s")
+	// 允许跨域的来源，逗号分隔，* 表示全部
+	config.DefaultInstance.SetDefault("server.allowOrigins", "*")
+	// 管理接口鉴权密钥，为空则不鉴权
+	config.DefaultInstance.SetDefault("manage.apiKey", "")
 }
 
 func initFiberParser() {
@@ -47,9 +55,18 @@ func InitWebApp(views fiber.Views) *webApp {
 	app := fiber.New(fiber.Config{
 		DisableStartupMessage: true,
 		Views:                 views,
+		ReadTimeout:           config.GetDuration("server.readTimeout"),
+		IdleTimeout:           config.GetDuration("server.idleTimeout"),
 		ErrorHandler: func(ctx *fiber.Ctx, err error) error {
-			if fiberErr, ok := err.(*fiber.Error); ok && fiberErr.Code == fiber.StatusNotFound {
+			// 统一记录请求处理错误：404 仅 debug 级别，5xx 记录原因
+			code := fiber.StatusInternalServerError
+			if fiberErr, ok := err.(*fiber.Error); ok {
+				code = fiberErr.Code
+			}
+			if code == fiber.StatusNotFound {
 				logger.Debugf("no route matched: method=%s path=%s", ctx.Method(), ctx.Path())
+			} else if code >= fiber.StatusInternalServerError {
+				logger.Errorf("request failed: method=%s path=%s error=%v", ctx.Method(), ctx.Path(), err)
 			}
 			return fiber.DefaultErrorHandler(ctx, err)
 		},
@@ -60,7 +77,10 @@ func InitWebApp(views fiber.Views) *webApp {
 			logger.Error(e)
 		},
 	}))
-	app.Use(cors.New())
+	app.Use(cors.New(cors.Config{
+		AllowOrigins: config.GetString("server.allowOrigins"),
+	}))
+	app.Use(RequestLogger)
 
 	return &webApp{app}
 }
@@ -134,8 +154,16 @@ func Delete(path string, handlers ...fiber.Handler) fiber.Router {
 	return defaultApp.Delete(path, handlers...)
 }
 func Start() error {
+	if config.GetString("manage.apiKey") == "" {
+		logger.Warn("未配置 manage.apiKey，管理接口未鉴权！生产环境请在配置文件中设置")
+	}
 	return defaultApp.Start(":" + config.GetString("server.port"))
 }
 func Shutdown() error {
 	return defaultApp.Shutdown()
+}
+
+// ShutdownWithTimeout 在限定时间内等待处理中的请求完成
+func ShutdownWithTimeout(timeout time.Duration) error {
+	return defaultApp.app.ShutdownWithTimeout(timeout)
 }

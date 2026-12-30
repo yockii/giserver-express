@@ -8,6 +8,8 @@
 - [x] 适配开源切片缓存(3dtiles)
 - [x] 适配矢量瓦片
 
+构建需要 Go 1.27+（版本见 go.mod）
+
 ## 使用
 1. 创建自定义空间，如名称为 testSpace 
 2. 空间下创建三维数据，需要指定发布位置，如Config
@@ -27,6 +29,36 @@
 proxy_set_header Host $host_name;
 proxy_set_header X-Forwarded-Proto $scheme;
 ```
+
+## 调试
+### OSS 连通性测试
+仅在调试模式下可用：启动时加 `-debug` 参数，或配置 `app.debug = true`（生产环境请勿开启）。接口位于 `/manage` 下，配置了 `manage.apiKey` 时同样需要携带。
+```
+GET /manage/debug/oss/{存储配置的id或名称}/{对象在OSS中的完整Key}
+```
+例如 `http://localhost:8080/manage/debug/oss/1/tiles/demo/tileset.json`
+
+- 使用该存储配置的 endpoint / bucket / AK 直接请求 OSS 并返回文件内容；成功时响应头带 `X-Oss-Request-Id`、`X-Oss-Debug-Probe`（各步耗时）
+- 失败时返回 JSON（状态码与 OSS 返回一致，网络层错误为 502），包含错误码、RequestId 和排查建议
+- 无论成败，日志中都会打印完整的连接信息：存储配置（密钥已遮盖）、实际请求地址、DNS / TCP / TLS 逐层探测结果、OSS 响应头
+
+常见错误：
+- `NoSuchBucket`：多为 Endpoint 所在地域与桶不一致（OSS 跨地域访问会报桶不存在），或桶名拼写错误
+- 日志警告“使用明文 HTTP”：Endpoint 显式写成了 `http://`，生产环境建议使用 `https://`
+
+## 配置说明
+| 配置项 | 默认值 | 说明 |
+|---|---|---|
+| `manage.apiKey` | 空 | 管理接口（`/manage/**`）鉴权密钥；为空则不鉴权（启动时会告警）。配置后请求需携带 `X-Api-Key: <key>`（或 `Authorization: Bearer <key>`） |
+| `server.allowOrigins` | `*` | 允许跨域的来源，逗号分隔；建议生产环境收紧为前端域名 |
+| `server.readTimeout` / `server.idleTimeout` | `30s` / `120s` | HTTP 服务读写/空闲超时 |
+| `app.node` | `1` | 雪花 ID 机器节点，多实例部署时各实例需不同 |
+| `app.debug` | `false` | 调试模式，开启后注册调试接口 |
+
+其他约定：
+- OSS 的 `endpoint` 不带协议时自动按 `https://` 访问；确需明文时显式写 `http://`
+- `/manage/store/list` 返回的 `accessKeySecret` 为占位符 `******`；更新时原样传回表示不修改密钥
+- 列表接口的 `orderBy` 仅接受该实体的真实字段名，非法字段返回 400
 
 ## 调用地址
 适配超图Cesium

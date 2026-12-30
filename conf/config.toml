@@ -5,7 +5,7 @@ host = 'localhost'
 password = 'root'
 port = 3306
 prefix = 't_'
-showsql = true
+showsql = false
 user = 'root'
 
 [logger]

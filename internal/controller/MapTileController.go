@@ -74,10 +74,12 @@ func (*mapTileController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.MapTileService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -94,13 +96,13 @@ func (*mapTileController) List(ctx *fiber.Ctx) error {
 }
 
 func (c *mapTileController) GetFile(ctx *fiber.Ctx) error {
-	df := ctx.Params("*")
+	df := util.UnescapeURLPath(ctx.Params("*"))
 	dfArray := strings.Split(df, "/")
 	var dp []string
 	for _, s := range dfArray {
 		dp = append(dp, s)
 	}
-	vtName := ctx.Params("name")
+	vtName := util.UnescapeURLPath(ctx.Params("name"))
 
 	requestFileName := dp[len(dp)-1]
 	ct := fiber.MIMEOctetStream

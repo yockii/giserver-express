@@ -5,7 +5,7 @@ import "github.com/bwmarrin/snowflake"
 var snowflakeNode *snowflake.Node
 
 func InitNode(node int64) (err error) {
-	snowflakeNode, err = snowflake.NewNode(1)
+	snowflakeNode, err = snowflake.NewNode(node)
 	if err != nil {
 		return err
 	}

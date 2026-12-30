@@ -10,6 +10,7 @@ import (
 	"github.com/yockii/giserver-express/internal/model"
 	"github.com/yockii/giserver-express/internal/service"
 	"github.com/yockii/giserver-express/pkg/server"
+	"github.com/yockii/giserver-express/pkg/util"
 )
 
 var SpaceController = new(spaceController)
@@ -67,10 +68,12 @@ func (*spaceController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.SpaceService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -87,7 +90,7 @@ func (*spaceController) List(ctx *fiber.Ctx) error {
 }
 
 func (c *spaceController) SpaceInfo(ctx *fiber.Ctx) error {
-	spaceName := ctx.Params("spaceName")
+	spaceName := util.UnescapeURLPath(ctx.Params("spaceName"))
 	space, err := service.SpaceService.FindByName(spaceName)
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)

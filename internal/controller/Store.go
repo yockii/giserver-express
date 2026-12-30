@@ -64,10 +64,12 @@ func (*storeController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.StoreService.List(condition, offset, limit, orderBy)
 	if err != nil {

@@ -3,18 +3,18 @@ package service
 import (
 	"encoding/json"
 	"errors"
-	"github.com/beevik/etree"
-	logger "github.com/sirupsen/logrus"
-	"github.com/yockii/giserver-express/internal/domain"
+	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 
+	"github.com/beevik/etree"
+	logger "github.com/sirupsen/logrus"
+
+	"github.com/yockii/giserver-express/internal/domain"
 	"github.com/yockii/giserver-express/internal/model"
 	"github.com/yockii/giserver-express/pkg/database"
 	"github.com/yockii/giserver-express/pkg/util"
@@ -28,7 +28,7 @@ var VectorTileService = &vectorTileService{
 type vectorTileService struct {
 	indexCache map[string]string
 	vtInfoMap  map[string]*model.VectorTile
-	lock       sync.Mutex
+	lock       sync.RWMutex
 }
 
 func (s *vectorTileService) Add(vt *model.VectorTile) (duplicated bool, err error) {
@@ -63,9 +63,13 @@ func (s *vectorTileService) Add(vt *model.VectorTile) (duplicated bool, err erro
 	return
 }
 
-func (*vectorTileService) Update(vectorTile *model.VectorTile) error {
+func (s *vectorTileService) Update(vectorTile *model.VectorTile) error {
 	if vectorTile.Id == 0 {
 		return errors.New("ID must be provided")
+	}
+	old, err := s.GetById(vectorTile.Id)
+	if err != nil {
+		return err
 	}
 
 	sess := database.DB.NewSession()
@@ -81,10 +85,19 @@ func (*vectorTileService) Update(vectorTile *model.VectorTile) error {
 		logger.Errorln(err)
 		return err
 	}
+	// 配置已变更，清除旧缓存（含改名的情况）
+	if old != nil {
+		s.ClearCache(old.Name)
+	}
 	return nil
 }
 
-func (*vectorTileService) Delete(id database.Int64) (err error) {
+func (s *vectorTileService) Delete(id database.Int64) (err error) {
+	old, err := s.GetById(id)
+	if err != nil {
+		return err
+	}
+
 	sess := database.DB.NewSession()
 	sess.Begin()
 	defer sess.Close()
@@ -97,6 +110,10 @@ func (*vectorTileService) Delete(id database.Int64) (err error) {
 	err = sess.Commit()
 	if err != nil {
 		logger.Errorln(err)
+		return
+	}
+	if old != nil {
+		s.ClearCache(old.Name)
 	}
 	return
 }
@@ -127,20 +144,41 @@ func (*vectorTileService) List(condition *model.VectorTile, offset, limit int, o
 	return
 }
 
+// GetById 直接从数据库加载，不经缓存
+func (*vectorTileService) GetById(id database.Int64) (*model.VectorTile, error) {
+	vt := &model.VectorTile{Id: id}
+	exists, err := database.DB.Get(vt)
+	if err != nil {
+		logger.Errorln(err)
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
+	return vt, nil
+}
+
 func (s *vectorTileService) FindByName(name string) (*model.VectorTile, error) {
 	if name == "" {
 		return nil, nil
 	}
-	s.lock.Lock()
-	defer s.lock.Unlock()
-
-	if vt, ok := s.vtInfoMap[name]; ok && vt != nil {
+	s.lock.RLock()
+	vt, ok := s.vtInfoMap[name]
+	s.lock.RUnlock()
+	if ok && vt != nil {
 		return vt, nil
 	}
 
-	vectorTile := new(model.VectorTile)
-	vectorTile.Name = name
-	exist, err := database.DB.Get(vectorTile)
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	// 双重检查，避免并发请求时重复查询
+	if vt, ok = s.vtInfoMap[name]; ok && vt != nil {
+		return vt, nil
+	}
+
+	vt = new(model.VectorTile)
+	vt.Name = name
+	exist, err := database.DB.Get(vt)
 	if err != nil {
 		logger.Errorln(err)
 		return nil, err
@@ -149,16 +187,44 @@ func (s *vectorTileService) FindByName(name string) (*model.VectorTile, error) {
 		return nil, nil
 	}
 
-	s.vtInfoMap[name] = vectorTile
+	s.vtInfoMap[name] = vt
 
-	return vectorTile, nil
+	return vt, nil
+}
+
+// child 查找子元素，父元素为空时返回空而不 panic
+func child(parent *etree.Element, path string) *etree.Element {
+	if parent == nil {
+		return nil
+	}
+	return parent.SelectElement(path)
+}
+
+// nodeText 返回元素文本，元素为空时返回空串
+func nodeText(el *etree.Element) string {
+	if el == nil {
+		return ""
+	}
+	return el.Text()
+}
+
+// elemFloat 读取子元素文本并转为数字，元素不存在时返回错误
+func elemFloat(parent *etree.Element, path string) (float64, error) {
+	el := child(parent, path)
+	if el == nil {
+		return 0, fmt.Errorf("cache config node missing: %s", path)
+	}
+	return strconv.ParseFloat(el.Text(), 64)
 }
 
 func (s *vectorTileService) GetIndex(name string) (string, error) {
 	if name == "" {
 		return "", nil
 	}
-	if ij, ok := s.indexCache[name]; ok && ij != "" {
+	s.lock.RLock()
+	ij, ok := s.indexCache[name]
+	s.lock.RUnlock()
+	if ok && ij != "" {
 		return ij, nil
 	}
 
@@ -191,8 +257,10 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 		objectKey := store.Path + vectorTile.PathName + "/" + vectorTile.IndexFileName
 		var reader io.Reader
 		reader, err = OssService.StreamFromStore(store, objectKey)
-		_, err = xmlDoc.ReadFrom(reader)
 		if err != nil {
+			return "", err
+		}
+		if _, err = xmlDoc.ReadFrom(reader); err != nil {
 			return "", err
 		}
 	} else {
@@ -200,12 +268,14 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 	}
 	// xml读取完毕，开始构造json
 	root := xmlDoc.SelectElement("SuperMapCache")
+	if root == nil {
+		return "", errors.New("cache config node missing: SuperMapCache")
+	}
 
 	scaleValueElements := root.FindElements("//sml:Scales/sml:Scale/sml:Value")
 	var scales []float64
 	for _, v := range scaleValueElements {
-		t := v.Text()
-		f, e := strconv.ParseFloat(t, 64)
+		f, e := strconv.ParseFloat(v.Text(), 64)
 		if e != nil {
 			logger.Errorln(e)
 			return "", e
@@ -213,31 +283,19 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 		scales = append(scales, f)
 	}
 
-	smlBounds := root.SelectElement("sml:Bounds")
+	smlBounds := child(root, "sml:Bounds")
 	bound := domain.SuperMapMvtBound{}
 	{
-		smlBoundsLeft := smlBounds.SelectElement("sml:Left")
-		bound.Left, err = strconv.ParseFloat(smlBoundsLeft.Text(), 64)
-		if err != nil {
-			logger.Errorln(err)
+		if bound.Left, err = elemFloat(smlBounds, "sml:Left"); err != nil {
 			return "", err
 		}
-		smlBoundsTop := smlBounds.SelectElement("sml:Top")
-		bound.Top, err = strconv.ParseFloat(smlBoundsTop.Text(), 64)
-		if err != nil {
-			logger.Errorln(err)
+		if bound.Top, err = elemFloat(smlBounds, "sml:Top"); err != nil {
 			return "", err
 		}
-		smlBoundsRight := smlBounds.SelectElement("sml:Right")
-		bound.Right, err = strconv.ParseFloat(smlBoundsRight.Text(), 64)
-		if err != nil {
-			logger.Errorln(err)
+		if bound.Right, err = elemFloat(smlBounds, "sml:Right"); err != nil {
 			return "", err
 		}
-		smlBoundsBottom := smlBounds.SelectElement("sml:Bottom")
-		bound.Bottom, err = strconv.ParseFloat(smlBoundsBottom.Text(), 64)
-		if err != nil {
-			logger.Errorln(err)
+		if bound.Bottom, err = elemFloat(smlBounds, "sml:Bottom"); err != nil {
 			return "", err
 		}
 		bound.LeftBottom = domain.Point{
@@ -250,11 +308,8 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 		}
 	}
 
-	smlImageSizeElement := root.SelectElement("sml:ImageSize")
 	var imageSize float64 = 512
-	imageSize, err = strconv.ParseFloat(smlImageSizeElement.Text(), 64)
-	if err != nil {
-		logger.Errorln(err)
+	if imageSize, err = elemFloat(root, "sml:ImageSize"); err != nil {
 		return "", err
 	}
 
@@ -293,8 +348,9 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 		ReturnType:             "URL",
 	}
 	{
-		scaleOriginalElement := root.SelectElement("sml:ScaleOriginalResolution")
-		idx.Scale, err = strconv.ParseFloat(scaleOriginalElement.Text(), 64)
+		if idx.Scale, err = elemFloat(root, "sml:ScaleOriginalResolution"); err != nil {
+			return "", err
+		}
 
 		idx.Layers = append(idx.Layers, domain.SuperMapMvtLayer{
 			Visible: true,
@@ -303,61 +359,52 @@ func (s *vectorTileService) GetIndex(name string) (string, error) {
 			Type:    "CUSTOM",
 		})
 
-		coordinateReferenceSystemElement := root.SelectElement("sml:CoordinateReferenceSystem")
-		distanceUnitElement := coordinateReferenceSystemElement.SelectElement("sml:Units")
-		ePSGCodeElement := coordinateReferenceSystemElement.SelectElement("sml:EPSGCode")
-		geographicCoordinateSystemElement := coordinateReferenceSystemElement.SelectElement("sml:GeographicCoordinateSystem")
-		CoordUnitElement := geographicCoordinateSystemElement.SelectElement("sml:Units")
-		NamesetElement := coordinateReferenceSystemElement.SelectElement("sml:Nameset")
-		nameElement := NamesetElement.SelectElement("sml:name")
+		crs := child(root, "sml:CoordinateReferenceSystem")
+		gcs := child(crs, "sml:GeographicCoordinateSystem")
+		datum := child(gcs, "sml:HorizonalGeodeticDatum")
+		ellipsoid := child(datum, "sml:Ellipsoid")
+		primeMeridian := child(gcs, "sml:PrimeMeridian")
 
-		horizonalGeodeticDatumElement := geographicCoordinateSystemElement.SelectElement("sml:HorizonalGeodeticDatum")
-		datumNamesetElement := horizonalGeodeticDatumElement.SelectElement("sml:Nameset")
-		datumNameElement := datumNamesetElement.SelectElement("sml:Name")
-		ellipsoidElement := horizonalGeodeticDatumElement.SelectElement("sml:Ellipsoid")
-		spheroidNamesetElement := ellipsoidElement.SelectElement("sml:Nameset")
-		spheroidNameElement := spheroidNamesetElement.SelectElement("sml:Name")
-		semiMajorAxisElement := ellipsoidElement.SelectElement("sml:SemiMajorAxis")
 		var semiMajorAxis float64
-		semiMajorAxis, err = strconv.ParseFloat(semiMajorAxisElement.Text(), 64)
+		semiMajorAxis, err = elemFloat(ellipsoid, "sml:SemiMajorAxis")
 		if err != nil {
 			logger.Errorln(err)
 			return "", err
 		}
 
-		primeMeridianElement := geographicCoordinateSystemElement.SelectElement("sml:PrimeMeridian")
-		primeMeridianNamesetElement := primeMeridianElement.SelectElement("sml:Nameset")
-		primeMeridianNameElement := primeMeridianNamesetElement.SelectElement("sml:Name")
+		crsName := nodeText(child(child(crs, "sml:Nameset"), "sml:name"))
+		coordUnit := nodeText(child(gcs, "sml:Units"))
+		primeMeridianName := nodeText(child(child(primeMeridian, "sml:Nameset"), "sml:Name"))
 
 		idx.PrjCoordSys = domain.SuperMapMvtPrjCoorSys{
-			DistanceUnit:    distanceUnitElement.Text(),
+			DistanceUnit:    nodeText(child(crs, "sml:Units")),
 			ProjectionParam: domain.SuperMapMvtProjParam{},
-			EpsgCode:        ePSGCodeElement.Text(),
-			CoordUnit:       CoordUnitElement.Text(),
-			Name:            nameElement.Text(),
+			EpsgCode:        nodeText(child(crs, "sml:EPSGCode")),
+			CoordUnit:       coordUnit,
+			Name:            crsName,
 			Projection: domain.SuperMapMvtProjection{
 				Type: "PRJ_NONPROJECTION",
 			},
 			Type: "PCS_EARTH_LONGITUDE_LATITUDE",
 			CoordSystem: domain.SuperMapMvtCoordSystem{
 				Datum: domain.SuperMapMvtCoordSystemDatum{
-					Name: datumNameElement.Text(),
+					Name: nodeText(child(child(datum, "sml:Nameset"), "sml:Name")),
 					Type: "DATUM_CHINA_2000",
 					Spheroid: domain.SuperMapMvtCoordSystemDatumSpheroid{
 						Flatten: 0.003352810681182319,
-						Name:    spheroidNameElement.Text(),
+						Name:    nodeText(child(child(ellipsoid, "sml:Nameset"), "sml:Name")),
 						Axis:    semiMajorAxis,
 						Type:    "SPHEROID_CHINA_2000",
 					},
 				},
-				Unit:           CoordUnitElement.Text(),
+				Unit:           coordUnit,
 				SpatialRefType: "SPATIALREF_EARTH_PROJECTION",
-				Name:           nameElement.Text(),
-				Type:           strings.ToUpper(nameElement.Text()),
+				Name:           crsName,
+				Type:           strings.ToUpper(crsName),
 				PrimeMeridian: domain.SuperMapMvtCoordSystemPrimeMeridian{
 					LongitudeValue: 0,
-					Name:           primeMeridianNameElement.Text(),
-					Type:           "PRIMEMERIDIAN_" + strings.ToUpper(primeMeridianNameElement.Text()),
+					Name:           primeMeridianName,
+					Type:           "PRIMEMERIDIAN_" + strings.ToUpper(primeMeridianName),
 				},
 			},
 		}
@@ -404,21 +451,18 @@ func (s *vectorTileService) ReadMvtFile(name string, dirAndFile ...string) (io.R
 	}
 	if store.StoreType == -1 {
 		// 本地存储
-		var file *os.File
-		fp := []string{
-			store.Path,
-			vt.PathName,
+		fp, ok := util.SafeJoin(store.Path, append([]string{vt.PathName}, dirAndFile...)...)
+		if !ok {
+			logger.Warnf("path traversal blocked: store=%s pathName=%s %v", store.Name, vt.PathName, dirAndFile)
+			return nil, nil
 		}
-		fp = append(fp, dirAndFile...)
-		file, err = os.Open(filepath.Join(fp...))
+		file, err := os.Open(fp)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, nil
 			}
-			var e *fs.PathError
-			if errors.As(err, &e) && e.Err == syscall.ENOSPC {
-				return nil, nil
-			}
+			logger.Errorln(err)
+			return nil, err
 		}
 		return file, nil
 	} else if store.StoreType == 1 {
@@ -428,12 +472,7 @@ func (s *vectorTileService) ReadMvtFile(name string, dirAndFile ...string) (io.R
 				objectKey += "/" + p
 			}
 		}
-		var reader io.Reader
-		reader, err = OssService.StreamFromStore(store, objectKey)
-		if err != nil {
-			return nil, err
-		}
-		return reader, nil
+		return OssService.StreamFromStore(store, objectKey)
 	}
 	return nil, nil
 }

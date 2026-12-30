@@ -1,9 +1,9 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 
@@ -35,6 +35,12 @@ func (*layerController) Add(ctx *fiber.Ctx) error {
 		})
 	}
 	d, err := service.LayerService.Add(layer)
+	if errors.Is(err, service.ErrDataNotExists) {
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  "data not exists",
+		})
+	}
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
@@ -73,10 +79,12 @@ func (*layerController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.LayerService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -96,11 +104,10 @@ func (c *layerController) GetLayerExtendXml(ctx *fiber.Ctx) error {
 	sceneIdStr := ctx.Params("sceneId")
 	sceneIdInt64, err := strconv.ParseInt(sceneIdStr, 10, 64)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	sceneId := database.Int64(sceneIdInt64)
-	layerName := ctx.Params("layerName")
+	layerName := util.UnescapeURLPath(ctx.Params("layerName"))
 	if sceneId == 0 || layerName == "" {
 		return ctx.SendStatus(fiber.StatusNotFound)
 	}
@@ -109,11 +116,17 @@ func (c *layerController) GetLayerExtendXml(ctx *fiber.Ctx) error {
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
+	if layer == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
 
 	var data *model.Data
 	data, err = service.DataService.GetById(layer.DataId)
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	if data == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	if data == nil {
 		return ctx.SendStatus(fiber.StatusNotFound)
@@ -129,45 +142,56 @@ func (*layerController) generateExtendXml(caption, dsAlias, createTime, layerNam
 }
 
 func (c *layerController) LayerConfig(ctx *fiber.Ctx) error {
-	spaceName := ctx.Params("spaceName")
-	layerName := ctx.Params("layerName")
+	spaceName := util.UnescapeURLPath(ctx.Params("spaceName"))
+	layerName := util.UnescapeURLPath(ctx.Params("layerName"))
 	space, err := service.SpaceService.FindByName(spaceName)
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	if space == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
 	}
 	var layer *model.SceneLayer
 	layer, err = service.LayerService.GetBySpaceIdAndLayerName(space.Id, layerName)
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
+	if layer == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
 	var data *model.Data
 	data, err = service.DataService.GetById(layer.DataId)
 	if err != nil {
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
+	if data == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
 
 	// 找到config路径，返回
 	if data.DataStoreTypeId == -1 {
-		return ctx.SendFile(path.Join(data.DataConfigPath, data.DataName))
-	} else {
-		store, err := service.StoreService.GetById(data.DataStoreTypeId)
-		if err != nil {
-			return ctx.SendStatus(fiber.StatusInternalServerError)
-		}
-		if store != nil {
-			reader, err := service.OssService.StreamFromStore(store, store.Path+data.DataConfigPath+"/"+data.DataName)
-			if err != nil {
-				return ctx.SendStatus(fiber.StatusInternalServerError)
-			}
-			return ctx.SendStream(reader)
-		}
+		return c.sendFromLocalFile(ctx, data, data.DataName)
 	}
-	return ctx.SendStatus(fiber.StatusNotFound)
+	store, err := service.StoreService.GetById(data.DataStoreTypeId)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	if store == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	if store.StoreType == -1 {
+		return c.sendFromLocalFile(ctx, data, data.DataName)
+	}
+	reader, err := service.OssService.StreamFromStore(store, store.Path+data.DataConfigPath+"/"+data.DataName)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	return ctx.SendStream(reader)
 }
 
 func (c *layerController) TileFile(ctx *fiber.Ctx) error {
-	spaceName := ctx.Params("spaceName")
-	dataName := ctx.Params("dataName")
+	spaceName := util.UnescapeURLPath(ctx.Params("spaceName"))
+	dataName := util.UnescapeURLPath(ctx.Params("dataName"))
 	var data *model.Data
 	data = service.DataService.GetFromCache(spaceName, "OSGB", dataName)
 	if data == nil {
@@ -191,8 +215,8 @@ func (c *layerController) TileFile(ctx *fiber.Ctx) error {
 		}
 	}
 
-	fold := ctx.Params("fold")
-	file := ctx.Params("file")
+	fold := util.UnescapeURLPath(ctx.Params("fold"))
+	file := util.UnescapeURLPath(ctx.Params("file"))
 
 	ctx.Set(fiber.HeaderConnection, "keep-alive")
 	ctx.Set(fiber.HeaderKeepAlive, "timeout=12")
@@ -205,39 +229,49 @@ func (c *layerController) TileFile(ctx *fiber.Ctx) error {
 
 	if data.DataStoreTypeId == -1 {
 		return c.sendFromLocalFile(ctx, data, fold, file)
-	} else {
-		store, err := service.StoreService.GetById(data.DataStoreTypeId)
-		if err != nil {
-			return ctx.SendStatus(fiber.StatusInternalServerError)
-		}
-		if store != nil {
-			if store.StoreType == -1 {
-				return c.sendFromLocalFile(ctx, data, fold, file)
-			} else if store.StoreType == 1 {
-				objectKey := store.Path + data.DataConfigPath + "/" + fold + "/" + file
-				fileInfo := util.HashHex(objectKey)
-				if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
-					return ctx.SendStatus(fiber.StatusNotModified)
-				}
-				reader, err := service.OssService.StreamFromStore(store, objectKey)
-				if err != nil {
-					return ctx.SendStatus(fiber.StatusInternalServerError)
-				}
-				ctx.Set(fiber.HeaderETag, fileInfo)
-				return ctx.SendStream(reader)
-			}
-		}
 	}
-	return ctx.SendStatus(fiber.StatusNotFound)
+	store, err := service.StoreService.GetById(data.DataStoreTypeId)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	if store == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	if store.StoreType == -1 {
+		return c.sendFromLocalFile(ctx, data, fold, file)
+	}
+	objectKey := store.Path + data.DataConfigPath + "/" + fold + "/" + file
+	fileInfo := util.HashHex(objectKey)
+	if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
+		return ctx.SendStatus(fiber.StatusNotModified)
+	}
+	reader, err := service.OssService.StreamFromStore(store, objectKey)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	ctx.Set(fiber.HeaderETag, fileInfo)
+	return ctx.SendStream(reader)
 }
 
-func (c *layerController) sendFromLocalFile(ctx *fiber.Ctx, data *model.Data, fold string, file string) error {
-	f, err := os.Open(path.Join(data.DataConfigPath, fold, file))
+func (c *layerController) sendFromLocalFile(ctx *fiber.Ctx, data *model.Data, elems ...string) error {
+	fp, ok := util.SafeJoin(data.DataConfigPath, elems...)
+	if !ok {
+		logger.Warnf("path traversal blocked: dataId=%d %v", data.Id, elems)
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	f, err := os.Open(fp)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ctx.SendStatus(fiber.StatusNotFound)
+		}
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
 	if fs, _ := f.Stat(); fs != nil {
+		if fs.IsDir() {
+			f.Close()
+			return ctx.SendStatus(fiber.StatusNotFound)
+		}
 		fileInfo := strconv.FormatInt(fs.ModTime().Unix(), 16)
 		if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
 			f.Close()

@@ -3,13 +3,14 @@ package controller
 import (
 	"github.com/gofiber/fiber/v2"
 
+	"github.com/yockii/giserver-express/pkg/config"
 	"github.com/yockii/giserver-express/pkg/server"
 	"github.com/yockii/giserver-express/pkg/util"
 )
 
 func InitRouter() {
 	{ // 管理
-		manage := server.Group("/manage")
+		manage := server.Group("/manage", server.ManageAuth)
 		store := manage.Group("/store")
 		store.Post("/", StoreController.Add)
 		store.Put("/", StoreController.Update)
@@ -46,6 +47,12 @@ func InitRouter() {
 		mt.Put("/", MapTileController.Update)
 		mt.Get("/list", MapTileController.List)
 		mt.Delete("/cache", MapTileController.DeleteCache)
+
+		// 调试接口，仅在调试模式（-debug 或 app.debug=true）下注册
+		if config.IsDebug() {
+			debug := manage.Group("/debug")
+			debug.Get("/oss/:store/*", DebugController.OssFile)
+		}
 	}
 
 	space := server.Group("/giservices/space")

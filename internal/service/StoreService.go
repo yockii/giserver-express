@@ -20,7 +20,7 @@ var StoreService = &storeService{
 type storeService struct {
 	cacheByName map[string]*model.Store
 	cacheById   map[database.Int64]*model.Store
-	lock        sync.Mutex
+	lock        sync.RWMutex
 }
 
 func (s *storeService) Add(store *model.Store) (duplicated bool, err error) {
@@ -59,14 +59,19 @@ func (s *storeService) Update(store *model.Store) error {
 	if store.Id == 0 {
 		return errors.New("ID must be provided")
 	}
+	// 密钥为占位符表示未修改，置空后 xorm 不会更新该列
+	if store.AccessKeySecret == util.SecretMask {
+		store.AccessKeySecret = ""
+	}
 
 	_, err := database.DB.ID(store.Id).Update(store)
 	if err != nil {
 		logger.Errorln(err)
 		return err
 	}
-	s.cache(store)
-	delete(OssService.ossClients, store.Id)
+	// 清除缓存，后续按需从数据库重新加载完整记录，避免把部分字段的请求体缓存成残缺数据
+	s.RemoveFromCache(store.Id)
+	OssService.RemoveClient(store.Id)
 	return nil
 }
 
@@ -109,6 +114,13 @@ func (*storeService) List(condition *model.Store, offset, limit int, orderBy str
 	total, err = sess.FindAndCount(&list, condition)
 	if err != nil {
 		logger.Errorln(err)
+		return
+	}
+	// 列表只返回脱敏后的密钥，明文仅在新增/更新时接收
+	for _, st := range list {
+		if st.AccessKeySecret != "" {
+			st.AccessKeySecret = util.SecretMask
+		}
 	}
 	return
 }
@@ -151,6 +163,8 @@ func (s *storeService) GetById(id database.Int64) (*model.Store, error) {
 }
 
 func (s *storeService) getFromCacheByName(storeName string) *model.Store {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 	store, ok := s.cacheByName[storeName]
 	if !ok {
 		return nil
@@ -158,11 +172,25 @@ func (s *storeService) getFromCacheByName(storeName string) *model.Store {
 	return store
 }
 func (s *storeService) getFromCacheById(id database.Int64) *model.Store {
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 	store, ok := s.cacheById[id]
 	if !ok {
 		return nil
 	}
 	return store
+}
+
+// RemoveFromCache 清除 store 的缓存（按 id 及其所有名称）
+func (s *storeService) RemoveFromCache(id database.Int64) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	delete(s.cacheById, id)
+	for name, st := range s.cacheByName {
+		if st.Id == id {
+			delete(s.cacheByName, name)
+		}
+	}
 }
 
 func (s *storeService) cache(store *model.Store) {

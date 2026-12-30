@@ -1,8 +1,8 @@
 package controller
 
 import (
+	"errors"
 	"os"
-	"path"
 	"strconv"
 	"strings"
 
@@ -72,10 +72,12 @@ func (*dataController) List(ctx *fiber.Ctx) error {
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
-	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx)
+	limit, offset, orderBy, err := server.ParsePaginationInfoFromQuery(ctx, condition)
 	if err != nil {
-		logger.Errorln(err)
-		return ctx.SendStatus(fiber.StatusInternalServerError)
+		return ctx.Status(fiber.StatusBadRequest).JSON(&server.CommonResponse{
+			Code: -1,
+			Msg:  err.Error(),
+		})
 	}
 	total, list, err := service.DataService.List(condition, offset, limit, orderBy)
 	if err != nil {
@@ -92,12 +94,18 @@ func (*dataController) List(ctx *fiber.Ctx) error {
 }
 
 func (c *dataController) DataFile(ctx *fiber.Ctx) error {
-	spaceName := ctx.Params("spaceName")
-	dataName := ctx.Params("dataName")
+	spaceName := util.UnescapeURLPath(ctx.Params("spaceName"))
+	dataName := util.UnescapeURLPath(ctx.Params("dataName"))
 
-	suffix := strings.ToUpper(dataName[strings.LastIndex(dataName, "."):])
+	dotIdx := strings.LastIndex(dataName, ".")
+	if dotIdx < 0 {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	suffix := strings.ToUpper(dataName[dotIdx:])
+	// dataType 约定为不带点（如 KML）
+	ext := strings.TrimPrefix(suffix, ".")
 	var data *model.Data
-	data = service.DataService.GetFromCache(spaceName, suffix, dataName)
+	data = service.DataService.GetFromCache(spaceName, ext, dataName)
 	if data == nil {
 		space, err := service.SpaceService.FindByName(spaceName)
 		if err != nil {
@@ -106,7 +114,11 @@ func (c *dataController) DataFile(ctx *fiber.Ctx) error {
 		if space == nil {
 			return ctx.SendStatus(fiber.StatusNotFound)
 		}
-		data, err = service.DataService.GetBySpaceIdAndDataName(space.Id, suffix, dataName)
+		data, err = service.DataService.GetBySpaceIdAndDataName(space.Id, ext, dataName)
+		if err == nil && data == nil {
+			// 兼容历史数据中 dataType 带点的写法（如 .KML）
+			data, err = service.DataService.GetBySpaceIdAndDataName(space.Id, suffix, dataName)
+		}
 		if err != nil {
 			return ctx.SendStatus(fiber.StatusInternalServerError)
 		}
@@ -118,39 +130,49 @@ func (c *dataController) DataFile(ctx *fiber.Ctx) error {
 
 	if data.DataStoreTypeId == -1 {
 		return c.sendFromLocalFile(ctx, data, data.DataName)
-	} else {
-		store, err := service.StoreService.GetById(data.DataStoreTypeId)
-		if err != nil {
-			return ctx.SendStatus(fiber.StatusInternalServerError)
-		}
-		if store != nil {
-			if store.StoreType == -1 {
-				return c.sendFromLocalFile(ctx, data, suffix)
-			} else if store.StoreType == 1 {
-				objectKey := store.Path + data.DataConfigPath + "/" + data.DataName
-				fileInfo := util.HashHex(objectKey)
-				if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
-					return ctx.SendStatus(fiber.StatusNotModified)
-				}
-				reader, err := service.OssService.StreamFromStore(store, objectKey)
-				if err != nil {
-					return ctx.SendStatus(fiber.StatusInternalServerError)
-				}
-				ctx.Set(fiber.HeaderETag, fileInfo)
-				return ctx.SendStream(reader)
-			}
-		}
 	}
-	return ctx.SendStatus(fiber.StatusNotFound)
+	store, err := service.StoreService.GetById(data.DataStoreTypeId)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	if store == nil {
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	if store.StoreType == -1 {
+		return c.sendFromLocalFile(ctx, data, data.DataName)
+	}
+	objectKey := store.Path + data.DataConfigPath + "/" + data.DataName
+	fileInfo := util.HashHex(objectKey)
+	if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
+		return ctx.SendStatus(fiber.StatusNotModified)
+	}
+	reader, err := service.OssService.StreamFromStore(store, objectKey)
+	if err != nil {
+		return ctx.SendStatus(fiber.StatusInternalServerError)
+	}
+	ctx.Set(fiber.HeaderETag, fileInfo)
+	return ctx.SendStream(reader)
 }
 
-func (c *dataController) sendFromLocalFile(ctx *fiber.Ctx, data *model.Data, file string) error {
-	f, err := os.Open(path.Join(data.DataConfigPath, file))
+func (c *dataController) sendFromLocalFile(ctx *fiber.Ctx, data *model.Data, elems ...string) error {
+	fp, ok := util.SafeJoin(data.DataConfigPath, elems...)
+	if !ok {
+		logger.Warnf("path traversal blocked: dataId=%d %v", data.Id, elems)
+		return ctx.SendStatus(fiber.StatusNotFound)
+	}
+	f, err := os.Open(fp)
 	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return ctx.SendStatus(fiber.StatusNotFound)
+		}
 		logger.Errorln(err)
 		return ctx.SendStatus(fiber.StatusInternalServerError)
 	}
 	if fs, _ := f.Stat(); fs != nil {
+		if fs.IsDir() {
+			f.Close()
+			return ctx.SendStatus(fiber.StatusNotFound)
+		}
 		fileInfo := strconv.FormatInt(fs.ModTime().Unix(), 16)
 		if ctx.Get(fiber.HeaderIfNoneMatch) == fileInfo {
 			f.Close()

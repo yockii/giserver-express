@@ -18,7 +18,7 @@ var DataService = &dataService{
 
 type dataService struct {
 	scpCache map[string]map[string]map[string]*model.Data
-	lock     sync.Mutex
+	lock     sync.RWMutex
 }
 
 func (*dataService) Add(data *model.Data) (duplicated bool, err error) {
@@ -52,7 +52,7 @@ func (*dataService) Add(data *model.Data) (duplicated bool, err error) {
 	return
 }
 
-func (*dataService) Update(data *model.Data) error {
+func (s *dataService) Update(data *model.Data) error {
 	if data.Id == 0 {
 		return errors.New("ID must be provided")
 	}
@@ -60,8 +60,31 @@ func (*dataService) Update(data *model.Data) error {
 	_, err := database.DB.ID(data.Id).Update(data)
 	if err != nil {
 		logger.Errorln(err)
+		return err
 	}
-	return err
+	s.removeFromCache(data.Id)
+	return nil
+}
+
+// removeFromCache 清除指定数据的缓存（配置更新后调用）
+func (s *dataService) removeFromCache(id database.Int64) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for spaceName, dtMap := range s.scpCache {
+		for dataType, dataMap := range dtMap {
+			for name, d := range dataMap {
+				if d.Id == id {
+					delete(dataMap, name)
+				}
+			}
+			if len(dataMap) == 0 {
+				delete(dtMap, dataType)
+			}
+		}
+		if len(dtMap) == 0 {
+			delete(s.scpCache, spaceName)
+		}
+	}
 }
 
 func (*dataService) Delete(id database.Int64) (err error) {
@@ -167,15 +190,18 @@ func (s *dataService) GetById(id database.Int64) (*model.Data, error) {
 
 func (s *dataService) GetFromCache(spaceName string, dataType string, dataName string) *model.Data {
 	dataType = strings.ToUpper(dataType)
+	s.lock.RLock()
+	defer s.lock.RUnlock()
 	spaceDataMap, hasSpace := s.scpCache[spaceName]
 	if !hasSpace {
 		return nil
 	}
-	dt, hasDataType := spaceDataMap[dataName]
+	// 层级为 空间名 -> 数据类型 -> 数据名
+	dt, hasDataType := spaceDataMap[dataType]
 	if !hasDataType {
 		return nil
 	}
-	data, hasData := dt[dataType]
+	data, hasData := dt[dataName]
 	if !hasData {
 		return nil
 	}

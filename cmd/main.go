@@ -1,10 +1,15 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
+	"syscall"
+	"time"
 
 	logger "github.com/sirupsen/logrus"
 
@@ -19,6 +24,7 @@ import (
 var VERSION = ""
 var (
 	daemon bool
+	debug  bool
 )
 
 func init() {
@@ -27,8 +33,12 @@ func init() {
 	config.DefaultInstance.SetDefault("database.host", "./conf/data.db")
 	config.DefaultInstance.SetDefault("database.prefix", "t_")
 	config.DefaultInstance.SetDefault("logger.level", "debug")
+	config.DefaultInstance.SetDefault("app.debug", false)
+	// 雪花算法机器节点，多实例部署时各实例需不同
+	config.DefaultInstance.SetDefault("app.node", 1)
 
 	flag.BoolVar(&daemon, "daemon", false, "以守护进程方式启动")
+	flag.BoolVar(&debug, "debug", false, "调试模式，开启调试接口（也可通过配置 app.debug=true 开启）")
 	flag.Parse()
 
 	// 写入配置文件
@@ -36,7 +46,14 @@ func init() {
 		logger.Errorln(err)
 	}
 
-	util.InitNode(1)
+	// 需在写入配置文件之后设置，否则 -debug 参数会被持久化到配置文件中
+	if debug {
+		config.Set("app.debug", true)
+	}
+
+	if err := util.InitNode(int64(config.GetInt("app.node"))); err != nil {
+		logger.Errorln(err)
+	}
 }
 
 func main() {
@@ -93,5 +110,20 @@ func runDaemon(args []string) {
 
 func startWeb() {
 	controller.InitRouter()
-	logger.Error(server.Start())
+
+	// 监听退出信号，优雅关闭服务与数据库连接
+	go func() {
+		quit := make(chan os.Signal, 1)
+		signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+		<-quit
+		logger.Infoln("收到退出信号，正在关闭服务...")
+		if err := server.ShutdownWithTimeout(10 * time.Second); err != nil {
+			logger.Errorln(err)
+		}
+		database.Close()
+	}()
+
+	if err := server.Start(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		logger.Errorln(err)
+	}
 }
